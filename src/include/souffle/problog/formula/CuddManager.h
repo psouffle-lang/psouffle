@@ -890,11 +890,13 @@ inline void adaptiveReorder(DdManager* manager) {
 
     if (node_count < 10000) {next = CUDD_REORDER_SIFT_CONVERGE; }
     else if (node_count < 50000) {next = CUDD_REORDER_SIFT; }
-    else if (node_count < 100000) {next = CUDD_REORDER_WINDOW4_CONV; }
-    else if (node_count < 300000) {next = CUDD_REORDER_WINDOW4;}
-    else if (node_count < 1000000) {next = CUDD_REORDER_WINDOW2;}
-    else if (node_count < 3000000) {next = CUDD_REORDER_WINDOW2;}
-    else {next = CUDD_REORDER_NONE; Cudd_AutodynDisable(manager);}
+    else {
+        // Window reordering barely shrinks large derivation-graph BDDs (they kept doubling
+        // until they crossed the old 3M cutoff); group sifting does. Never re-enable autodyn
+        // with CUDD_REORDER_NONE: every triggered reordering then fails and the running
+        // bddAnd/bddOr returns NULL with err=0.
+        next = CUDD_REORDER_GROUP_SIFT;
+    }
 
     if (next != currentReorderingType) {
         Cudd_AutodynEnable(manager, next);
