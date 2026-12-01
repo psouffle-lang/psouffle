@@ -7,6 +7,10 @@ our **CAV 2026** and **FMCAD 2026** work:
 - **CAV 2026:** incremental inference after fact insertions and deletions.
 - **FMCAD 2026:** full inference with derivation-graph rewrite and exact BDD counting.
 
+> **Note:** This repository is the shared, ongoing codebase. It is not the
+> version used for the CAV 2026 or FMCAD 2026 evaluations, so results and
+> running times may differ from those reported in the papers.
+
 An optional naive lifted fastpath handles eligible pointwise outputs.
 Paper benchmarks and experiment scripts are bundled under
 [evaluation/](evaluation/README.md).
