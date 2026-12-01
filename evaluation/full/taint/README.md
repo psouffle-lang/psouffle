@@ -75,3 +75,11 @@ python3 FMCAD.py -RQ2 --only taint --rq2-engines souffle --souffle-bin "$SOUFFLE
 The runner compiles each stage once, executes the pipeline in `stages.txt`
 order, and writes `facts.prob` plus consistency fields in `run.meta.json`
 for each completed non-baseline stage.
+
+Predecessor stages run with `--derv-only`. Their outputs are folded into the
+next stage with probability `1.0`, so their probabilities never reach the
+final answer; only the last stage (`taint-lim`) runs the requested inference
+mode. The final outputs are identical to exact inference on every stage.
+Exact `pt-obj` inference on `angulo`, `tuio-droid`, and `video-game` takes
+from over a minute to more than 30 minutes, and its result is discarded.
+Set `PSF_TAINT_FULL_STAGES=1` to run exact inference on every stage again.
