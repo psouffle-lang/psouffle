@@ -405,7 +405,8 @@ void buildFormulasCyclewiseInternal(
     std::vector<double>* roundTimingsMs = nullptr,
     const std::function<void(const FcHeartbeatSnapshot&)>& heartbeatCallback = nullptr,
     std::size_t heartbeatIntervalMs = 5000,
-    bool standaloneFull = false
+    bool standaloneFull = false,
+    const std::unordered_set<NodePtr>* seedFalseNodes = nullptr
 ) {
     const bool freshFormulaMaps = nodeFormulas.empty() && edgeFormulas.empty();
      FunctionTimer timer("Build Formulas Cyclewise using DAG + Depth");
@@ -483,6 +484,10 @@ void buildFormulasCyclewiseInternal(
     auto initializeNode = [&](const NodePtr& node) {
         if (seedTrueNodes.count(node)) {
             FormulaNodeRef var = formulaManager.getTrue();
+            nodeFormulas[node] = var;
+            baseNodeFormulas[node] = var;
+        } else if (seedFalseNodes && seedFalseNodes->count(node)) {
+            FormulaNodeRef var = formulaManager.getFalse();
             nodeFormulas[node] = var;
             baseNodeFormulas[node] = var;
         } else if (node->isFact) {
@@ -978,10 +983,11 @@ void buildFormulasCyclewise(
     const std::unordered_set<NodePtr>& seedTrueNodes = {},
     std::vector<double>* roundTimingsMs = nullptr,
     const std::function<void(const FcHeartbeatSnapshot&)>& heartbeatCallback = nullptr,
-    std::size_t heartbeatIntervalMs = 5000
+    std::size_t heartbeatIntervalMs = 5000,
+    const std::unordered_set<NodePtr>* seedFalseNodes = nullptr
 ) {
     buildFormulasCyclewiseInternal(view, formulaManager, nodeFormulas, edgeFormulas, seedTrueNodes,
-            roundTimingsMs, heartbeatCallback, heartbeatIntervalMs);
+            roundTimingsMs, heartbeatCallback, heartbeatIntervalMs, false, seedFalseNodes);
 }
 
 // Standalone full execution opts into canonical CUDD event registration;

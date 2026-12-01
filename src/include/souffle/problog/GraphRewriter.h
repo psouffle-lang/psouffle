@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <deque>
 #include <limits>
@@ -41,6 +42,7 @@ struct GraphRewriteStats {
     size_t totalDetectedRegionEdges = 0;  ///< Total edge count summed over detected SISO regions
     size_t numRegionsRewritten = 0;    ///< Total SISO regions rewritten
     size_t numGeneralRegionsRewritten = 0;  ///< Regions summarized via general rewrite
+    size_t numObserversRecorded = 0;  ///< Queried nodes deleted with a region, recovered from records
     size_t numAllFactsRegionsRewritten = 0;
     size_t numSingleHyperedgeRegionsRewritten = 0;
     size_t numLinearRegionsRewritten = 0;
@@ -100,6 +102,7 @@ struct RewriteFeatureFlags {
     bool forceFullSisoDetect = false; ///< force full-graph SISO detect (disable dirty-frontier detect)
     bool relaxCompactionDirty   = true;   ///< reseed only the surviving compacted edge endpoints
     size_t maxGeneralPasses     = 1;      ///< bounded general-SISO passes after fast fixpoint
+    bool allowObservers         = false;  ///< queried internal nodes do not block general regions
 };
 
 /**
@@ -126,6 +129,8 @@ public:
         GraphRewriteStats stats;
         view.invalidateCaches();
         precomputedProbResult.clear();
+        observerRecords.clear();
+        virtualQueryNodes.clear();
         std::unique_ptr<WeightedBDDManager> bddManager;
         double managerInitMs = 0.0;
         bool managerInitialized = false;
@@ -146,6 +151,9 @@ public:
         auto initialEvidenceStart = std::chrono::steady_clock::now();
         const auto evidenceAffectedNodes = collectEvidenceAffectedNodes(view);
         stats.initialEvidenceAffectedMs = toMs(std::chrono::steady_clock::now() - initialEvidenceStart);
+        // Observer records recover marginals by total probability over the entry,
+        // which is not valid once evidence conditions the model.
+        const bool allowObservers = flags.allowObservers && evidenceAffectedNodes.empty();
 
         // Only the first region should attribute manager init time; subsequent regions reuse the same manager.
         bool firstRegionTiming = true;
@@ -274,6 +282,7 @@ public:
             // pass scans many candidates that will be consumed by simple
             // rewrites anyway.
             fullDetectOptions.enableGeneral = false;
+            fullDetectOptions.allowObservers = allowObservers;
             GraphAnalyzer::FastPathDetectOptions detectOptions = fullDetectOptions;
             bool primaryDetectMask = false;
             bool primaryDetectCanFallback = false;
@@ -321,6 +330,7 @@ public:
                 generalDetectOptions.enableAllFactsToSO = false;
                 generalDetectOptions.enableFanOutConverge = false;
                 generalDetectOptions.enableGeneral = true;
+                generalDetectOptions.allowObservers = allowObservers;
                 regions = GraphAnalyzer::detectAllSISOStrictFromExit(
                         view, nullptr, nullptr, true, &generalDetectOptions);
             }
@@ -584,7 +594,7 @@ public:
                         for (auto n : inputs) {
                             if (!n) continue;
                             if (view.getIncomingEdges(n).empty() && view.getOutgoingEdges(n).empty()) {
-                                if (nodes.erase(n) > 0) {
+                                if (eraseIsolatedFact(view, n, evidenceAffectedNodes)) {
                                     ++removedNodes;
                                 }
                             }
@@ -665,6 +675,18 @@ public:
                         size_t removedNodes = 0;
                         if (nodes.erase(mid) > 0) {
                             ++removedNodes;
+                        }
+                        if (mid->needOutput) {
+                            // mid = (entry or not entry) & e1, so it is an observer of the chain.
+                            observerRecords.push_back(
+                                    {mid, region.entry, entryNeg ? 0.0 : p1, entryNeg ? p1 : 0.0});
+                            if (!region.entry->needOutput && !precomputedProbResult.count(region.entry)) {
+                                region.entry->needOutput = true;
+                                virtualQueryNodes.insert(region.entry);
+                            } else {
+                                region.entry->needOutput = true;
+                            }
+                            ++stats.numObserversRecorded;
                         }
                         stats.numEdgesRemoved += removedEdges;
                         stats.numEdgesAdded += 1;
@@ -822,7 +844,7 @@ public:
                         if (mixedPolarity) {
                             removeFanAndConv();
                             if (view.getIncomingEdges(entryNode).empty() && view.getOutgoingEdges(entryNode).empty()) {
-                                if (nodes.erase(entryNode) > 0) ++removedNodes;
+                                if (eraseIsolatedFact(view, entryNode, evidenceAffectedNodes)) ++removedNodes;
                             }
                             stats.numEdgesRemoved += removedEdges;
                             stats.numNodesRemoved += removedNodes;
@@ -956,6 +978,7 @@ public:
                     timing.applyMs = 0.0;
                 } else {
                     usedFastGeneralSummary = region.kind == SISORegionKind::General &&
+                            region.observers.empty() &&
                             tryComputeFastConjConditionalProbability(
                                     region, regionView, condProb, dumpStats, &timing);
                     if (!usedFastGeneralSummary) {
@@ -999,11 +1022,40 @@ public:
                     continue;
                 }
 
+                // A node may have become a (virtual) query after this region was detected,
+                // when another region in the same round recorded it as an entry.
+                if (!isSimple && std::any_of(region.internalNodes.begin(), region.internalNodes.end(),
+                            [&](const NodePtr& n) {
+                                return n != region.entry && n != region.exit && n->needOutput && !n->isFact &&
+                                        std::find(region.observers.begin(), region.observers.end(), n) ==
+                                                region.observers.end();
+                            })) {
+                    continue;
+                }
+                std::vector<ObserverRecord> regionRecords;
+                if (!region.observers.empty()) {
+                    if (isSimple || !bddManager) continue;
+                    regionRecords = computeObserverRecords(*bddManager, regionView, region);
+                }
+
                 auto applyStart = std::chrono::steady_clock::now();
                 const auto nodesRemovedBefore = stats.numNodesRemoved;
                 const auto edgesRemovedBefore = stats.numEdgesRemoved;
                 const auto edgesAddedBefore = stats.numEdgesAdded;
                 EdgePtr newEdge = applyRegionRewrite(graph, view, region, condProb, stats, dumpStats, isSimple);
+                if (!regionRecords.empty() && newEdge) {
+                    // The entry must stay answerable until the records are resolved; if a
+                    // later rewrite deletes it, that rewrite records it as an observer.
+                    // An output whose marginal was already precomputed is a real query.
+                    if (!region.entry->needOutput && !precomputedProbResult.count(region.entry)) {
+                        region.entry->needOutput = true;
+                        virtualQueryNodes.insert(region.entry);
+                    } else {
+                        region.entry->needOutput = true;
+                    }
+                    observerRecords.insert(observerRecords.end(), regionRecords.begin(), regionRecords.end());
+                    stats.numObserversRecorded += regionRecords.size();
+                }
                 double applyMs = toMs(std::chrono::steady_clock::now() - applyStart);
                 timing.applyMs = applyMs;
                 loopRewrittenMs += applyMs;
@@ -1118,7 +1170,8 @@ public:
                 // Compaction only absorbs deterministic facts. The semantic
                 // occurrence map is only consulted for probabilistic facts, so
                 // avoid rebuilding it on every pass.
-                const SemanticFactUseStats semanticFactStats;
+                SemanticFactUseStats semanticFactStats;
+                semanticFactStats.allowObservers = allowObservers;
                 for (auto edge : edgeList) {
                     if (!edge) continue;
                     const auto& inputs = edge->getInputs();
@@ -1531,17 +1584,21 @@ private:
     struct SemanticFactUseStats {
         std::unordered_map<std::size_t, std::size_t> inputOccurrences;
         std::unordered_map<std::size_t, std::size_t> pinnedNodes;
+        // Queried facts may be absorbed: a fact's marginal is its own probability, and an
+        // absorbed fact becomes isolated, where its output value is precomputed.
+        bool allowObservers = false;
     };
 
     static bool isProbabilisticFactNode(const NodePtr& node) {
         return node && node->isFact && node->getProbability() > 0.0 && node->getProbability() < 1.0;
     }
 
-    static SemanticFactUseStats buildSemanticFactUseStats(const WorkingSubgraphView& view) {
+    static SemanticFactUseStats buildSemanticFactUseStats(const WorkingSubgraphView& view, bool allowObservers = false) {
         SemanticFactUseStats stats;
+        stats.allowObservers = allowObservers;
         for (auto node : view.getNodes()) {
             if (!isProbabilisticFactNode(node)) continue;
-            if (node->needOutput || node->hasEvidence()) {
+            if ((node->needOutput && !allowObservers) || node->hasEvidence()) {
                 ++stats.pinnedNodes[node->getSemanticFactId()];
             }
         }
@@ -1557,7 +1614,7 @@ private:
 
     static bool canAbsorbFactLiteral(const WorkingSubgraphView& view, const NodePtr& node,
             const SemanticFactUseStats& semanticStats, std::size_t localOccurrences = 1) {
-        if (!node || !node->isFact || node->hasEvidence() || node->needOutput) {
+        if (!node || !node->isFact || node->hasEvidence() || (node->needOutput && !semanticStats.allowObservers)) {
             return false;
         }
         if (!view.getIncomingEdges(node).empty()) {
@@ -1576,6 +1633,16 @@ private:
         }
         auto occIt = semanticStats.inputOccurrences.find(semanticId);
         return occIt != semanticStats.inputOccurrences.end() && occIt->second == localOccurrences;
+    }
+
+    // Drop an isolated node, keeping the value of a queried fact.
+    static bool eraseIsolatedFact(WorkingSubgraphView& view, const NodePtr& node,
+            const std::unordered_set<NodePtr>& evidenceAffectedNodes) {
+        if (node->needOutput) {
+            if (!canPrecomputeOutputFact(view, node, evidenceAffectedNodes)) return false;
+            precomputedProbResult[node] = node->getProbability();
+        }
+        return view.mutableNodes().erase(node) > 0;
     }
 
     static bool canPrecomputeOutputFact(const WorkingSubgraphView& view, const NodePtr& node,
@@ -2272,6 +2339,27 @@ private:
                       << " [eval " << evalMs << " ms]" << std::endl;
         }
         return true;
+    }
+
+    // Pr(o | entry) and Pr(o | not entry) for every observer of the region.
+    std::vector<ObserverRecord> computeObserverRecords(WeightedBDDManager& bddManager,
+            SubgraphView& regionView, const SISORegionInfo& region) const {
+        std::vector<ObserverRecord> records;
+        std::array<std::map<NodePtr, BddNodeRef>, 2> nodeFormulas;
+        std::array<std::map<EdgePtr, BddNodeRef>, 2> edgeFormulas;
+        const std::unordered_set<NodePtr> entrySet = {region.entry};
+        buildFormulasCyclewise(regionView, bddManager, nodeFormulas[1], edgeFormulas[1], entrySet);
+        buildFormulasCyclewise(regionView, bddManager, nodeFormulas[0], edgeFormulas[0], {}, nullptr,
+                nullptr, 5000, &entrySet);
+        auto wmc = [&](int branch, const NodePtr& node) {
+            auto it = nodeFormulas[branch].find(node);
+            return it == nodeFormulas[branch].end() ? 0.0
+                                                    : bddManager.computeWeightedModelCount(it->second);
+        };
+        for (const auto& observer : region.observers) {
+            records.push_back({observer, region.entry, wmc(1, observer), wmc(0, observer)});
+        }
+        return records;
     }
 
     double computeRegionConditionalProbability(WeightedBDDManager& bddManager,

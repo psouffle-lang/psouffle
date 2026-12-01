@@ -196,6 +196,10 @@ Public generated runtime options for this branch:
   with inference and excludes `--derv-only`. It uses the residual active graph
   after SISO and before component solving.
   The compiler accepts the option to bake the same placement default.
+- `--siso-observer`: with `--rewrite`, a queried node that is read only inside a
+  SISO region no longer blocks the region. Its marginal is recovered exactly as
+  `Pr(entry) * Pr(o | entry) + (1 - Pr(entry)) * Pr(o | not entry)`. Off by
+  default and disabled when evidence is present.
 
 - `-F, --facts, --input-dir <DIR>`: fact directory.
 - `-D, --output, --output-dir <DIR>`: output directory.

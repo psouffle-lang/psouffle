@@ -4111,11 +4111,49 @@ inline std::unordered_map<NodePtr, double> precomputedProbResult;
 inline std::unordered_map<std::string, double> precomputedTupleProbResult;
 inline std::unordered_map<NodePtr, double> probResult;
 
+// Observer-transparent SISO: a queried node that is read only inside a summarized
+// region is deleted with the region. Its marginal is recovered by total probability
+// over the region entry: Pr(o) = Pr(entry) * p1 + (1 - Pr(entry)) * p0.
+struct ObserverRecord {
+    NodePtr observer;
+    NodePtr entry;
+    double p1;  // Pr(o | entry)
+    double p0;  // Pr(o | not entry)
+};
+inline std::vector<ObserverRecord> observerRecords;
+// Entries promoted to queries only so that records can be resolved; not reported.
+inline std::unordered_set<NodePtr> virtualQueryNodes;
+
+// Resolve observer records in reverse creation order: a later rewrite may delete an
+// earlier record's entry, and then stores the record that defines it.
+inline void resolveObserverRecords(std::unordered_map<NodePtr, double>& nodeProbabilities,
+        const std::vector<std::pair<NodePtr, NodePtr>>& outputAliases = {}) {
+    auto lookup = [&](const NodePtr& node) {
+        if (auto it = nodeProbabilities.find(node); it != nodeProbabilities.end()) return it->second;
+        if (auto it = precomputedProbResult.find(node); it != precomputedProbResult.end()) return it->second;
+        for (const auto& [alias, root] : outputAliases) {
+            if (alias != node) continue;
+            if (auto it = nodeProbabilities.find(root); it != nodeProbabilities.end()) return it->second;
+            if (auto it = precomputedProbResult.find(root); it != precomputedProbResult.end()) return it->second;
+        }
+        auto it = precomputedTupleProbResult.find(node->getTuple().toString());
+        if (it == precomputedTupleProbResult.end()) {
+            throw std::runtime_error("Missing observer-record entry probability for " + node->toString());
+        }
+        return it->second;
+    };
+    for (auto rec = observerRecords.rbegin(); rec != observerRecords.rend(); ++rec) {
+        const double pEntry = lookup(rec->entry);
+        nodeProbabilities[rec->observer] = pEntry * rec->p1 + (1.0 - pEntry) * rec->p0;
+    }
+}
+
 void dumpProbabilities(
     std::unordered_map<NodePtr, double>& nodeProbabilities, const std::string& outputDir = "./output/",
           const std::string& fileName = "facts",
           const std::vector<std::pair<NodePtr, NodePtr>>& outputAliases = {},
           const std::vector<NodePtr>& hiddenOutputRoots = {}) {
+    resolveObserverRecords(nodeProbabilities, outputAliases);
     std::ofstream outputFile(souffle::joinOutputPath(outputDir, fileName + ".prob"));
     outputFile << std::setprecision(8);
     std::map<std::string, double> tupleProbabilities;
@@ -4147,12 +4185,16 @@ void dumpProbabilities(
             prob = itPre->second;
         }
         if (!hiddenRoots.count(node) && !hiddenTuples.count(node->getTuple().toString()) &&
+                !virtualQueryNodes.count(node) &&
                 (node->needOutput || precomputedProbResult.count(node))) {
             tupleProbabilities.emplace(node->getTuple().toString(), prob);
         }
     }
+    std::unordered_set<std::string> virtualTuples;
+    for (const auto& node : virtualQueryNodes) virtualTuples.insert(node->getTuple().toString());
+    for (const auto& [tupleStr, prob] : tupleProbabilities) virtualTuples.erase(tupleStr);
     for (const auto& [tupleStr, prob] : precomputedTupleProbResult) {
-        if (!hiddenTuples.count(tupleStr)) tupleProbabilities.emplace(tupleStr, prob);
+        if (!hiddenTuples.count(tupleStr) && !virtualTuples.count(tupleStr)) tupleProbabilities.emplace(tupleStr, prob);
     }
     for (const auto& [alias, root] : outputAliases) {
         double probability;

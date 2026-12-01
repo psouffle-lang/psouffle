@@ -32,6 +32,7 @@ struct SISORegionInfo {
     NodePtr exit = nullptr;                  // SO node (exit)
     bool valid = false;
     bool prefixAllFactsRequired = false;     // Keep this flag for now; may use support for finer checks later
+    std::vector<NodePtr> observers;          // Queried internal nodes read only inside the region
     SISORegionKind kind = SISORegionKind::Unknown;  // SISO kind tag for fast-path handling
 };
 
@@ -110,6 +111,7 @@ public:
         size_t maxGeneralRegionsPerDetect = 256;
         size_t maxGeneralCandidateEntries = 16;
         bool requireGeneralRandomVariable = true;
+        bool allowObservers = false;  // queried internal nodes do not block a general region
     };
 
 private:
@@ -189,6 +191,9 @@ private:
     struct SemanticFactUseStats {
         std::unordered_map<std::size_t, std::size_t> inputOccurrences;
         std::unordered_map<std::size_t, std::size_t> pinnedNodes;
+        // Queried facts may be absorbed: a fact's marginal is its own probability, and an
+        // absorbed fact becomes isolated, where its output value is precomputed.
+        bool allowObservers = false;
     };
 
     static bool isProbabilisticFact(const NodePtr& node) {
@@ -217,11 +222,12 @@ private:
         return false;
     }
 
-    static SemanticFactUseStats buildSemanticFactUseStats(const DerivationGraphViewInterface& g) {
+    static SemanticFactUseStats buildSemanticFactUseStats(const DerivationGraphViewInterface& g, bool allowObservers = false) {
         SemanticFactUseStats stats;
+        stats.allowObservers = allowObservers;
         for (auto node : g.getNodes()) {
             if (!isProbabilisticFact(node)) continue;
-            if (node->needOutput || node->hasEvidence()) {
+            if ((node->needOutput && !allowObservers) || node->hasEvidence()) {
                 ++stats.pinnedNodes[node->getSemanticFactId()];
             }
         }
@@ -237,7 +243,7 @@ private:
 
     static bool canAbsorbFactLiteral(const DerivationGraphViewInterface& g, NodePtr node,
             const SemanticFactUseStats& semanticStats, std::size_t localOccurrences = 1) {
-        if (!node || !node->isFact || node->hasEvidence() || node->needOutput) {
+        if (!node || !node->isFact || node->hasEvidence() || (node->needOutput && !semanticStats.allowObservers)) {
             return false;
         }
         if (!g.getIncomingEdges(node).empty()) {
@@ -419,7 +425,7 @@ private:
                 }
             }
             if (node != entry && node != exit) {
-                if (node->needOutput || node->hasEvidence()) {
+                if (node->hasEvidence() || (node->needOutput && !opts.allowObservers)) {
                     return invalid;
                 }
                 for (EdgePtr outgoing : g.getOutgoingEdges(node)) {
@@ -431,7 +437,11 @@ private:
         }
 
         std::vector<EdgePtr> edges(regionEdges.begin(), regionEdges.end());
-        return makeRegion(entry, exit, edges, SISORegionKind::General);
+        SISORegionInfo region = makeRegion(entry, exit, edges, SISORegionKind::General);
+        for (NodePtr node : region.internalNodes) {
+            if (node != entry && node != exit && node->needOutput) region.observers.push_back(node);
+        }
+        return region;
     }
 
     static SISORegionInfo tryBuildBoundedGeneralRegion(const DerivationGraphViewInterface& g,
@@ -497,7 +507,7 @@ private:
         SemanticFactUseStats semanticFactStats;
         if (opts.enableSingleHyperedge || opts.enableAllFactsToSO || opts.enableFanOutConverge ||
                 opts.enableGeneral) {
-            semanticFactStats = buildSemanticFactUseStats(g);
+            semanticFactStats = buildSemanticFactUseStats(g, opts.allowObservers);
         }
         auto tSemanticEnd = std::chrono::steady_clock::now();
         if (stats) {
@@ -592,7 +602,7 @@ private:
             NodePtr mid = g.getOutput(e1);
             if (!entry || !mid) continue;
             if (entry == mid) continue;
-            if (mid->hasEvidence() || mid->needOutput) continue;  // mid cannot be query/evidence
+            if (mid->hasEvidence() || (mid->needOutput && !opts.allowObservers)) continue;  // observers get a record
             // Linear contraction deletes `mid`, so `mid` must be single-source from this edge.
             auto midIn = g.getIncomingEdges(mid);
             if (midIn.size() != 1 || midIn[0] != e1) continue;
@@ -661,7 +671,7 @@ private:
         auto tFanStart = std::chrono::steady_clock::now();
         if (opts.enableFanOutConverge) for (NodePtr si : nodeScan) {
             if (!si) continue;
-            if (!si->isFact || si->hasEvidence() || si->needOutput) continue;
+            if (!si->isFact || si->hasEvidence() || (si->needOutput && !opts.allowObservers)) continue;
             const auto& outsSi = g.getOutgoingEdges(si);
             if (outsSi.size() < 2) continue;  // need fan-out
             bool bad = false;

@@ -2640,6 +2640,7 @@ void runPipeline(
             // rewrite behavior misleading.
             rewriteFlags.forceFullSisoDetect = opt.isForceFullSisoDetectEnabled();
             rewriteFlags.relaxCompactionDirty = opt.isRelaxCompactionDirtyEnabled();
+            rewriteFlags.allowObservers = opt.isSisoObserverEnabled();
             rewriteStats = rewriter.rewriteUntilFixpoint(*graph, view, opt.isProfiling(), rewriteFlags);
         };
         if (rewriteDecision.useImplicit) {
@@ -2879,7 +2880,9 @@ void runPipeline(
                   << ", randomVarsRemoved=" << rewriteStats.totalRandomVars
                   << ", compactionMs=" << rewriteStats.totalCompactionMs
                   << ", cleanupMs=" << rewriteStats.totalCleanupMs
-                  << ", simpleFactRegions=" << rewriteStats.simpleFactRegions << std::endl;
+                  << ", simpleFactRegions=" << rewriteStats.simpleFactRegions
+                  << ", generalRegions=" << rewriteStats.numGeneralRegionsRewritten
+                  << ", observersRecorded=" << rewriteStats.numObserversRecorded << std::endl;
         if (rewriteHybridStage) {
             debugger.addInfo("rewrite_impl", rewriteDecision.impl);
             debugger.addInfo("rewrite_reason", rewriteDecision.reason);
@@ -2900,6 +2903,7 @@ void runPipeline(
             debugger.addInfo("rewrite_simple_regions", std::to_string(allFactsRegions + singleRegions +
                     linearRegions + parallelRegions + fanOutRegions + rewriteStats.simpleFactRegions));
             debugger.addInfo("rewrite_general_regions", std::to_string(rewriteStats.numGeneralRegionsRewritten));
+            debugger.addInfo("rewrite_observers_recorded", std::to_string(rewriteStats.numObserversRecorded));
             // Net contributions include overlay commits, splitting, compaction,
             // cleanup, and output recovery. Preserve signed graph growth.
             const auto generalNodesRemoved = static_cast<long long>(rewriteStats.numGeneralNodesRemoved);
