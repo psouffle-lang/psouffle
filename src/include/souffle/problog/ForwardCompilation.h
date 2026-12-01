@@ -528,6 +528,16 @@ void buildFormulasCyclewiseInternal(
         visited[cid] = true;
 
         const auto& cycleEdges = depGraph.edgeCycles[cid];
+        // A single-node SCC without a self-loop gets each incoming edge formula exactly once, so
+        // its node formula is one disjunction after the worklist drains; rebuilding it after every
+        // edge would redo the whole OR once per incoming edge.
+        bool deferOr = depGraph.nodeCycles[cid].size() == 1;
+        for (const auto& e : cycleEdges) {
+            if (!deferOr) break;
+            for (const auto& in : view.getInputs(e)) {
+                if (depGraph.nodeCycles[cid].count(in)) { deferOr = false; break; }
+            }
+        }
         std::priority_queue<PrioritizedEdge> worklist;
         std::set<EdgePtr> inWorklist;
 
@@ -647,7 +657,7 @@ void buildFormulasCyclewiseInternal(
 
                 FormulaNodeRef newNodeF;
                 bool hasNewNodeF = false;
-                if (!hasNewNodeF) {
+                if (!hasNewNodeF && !deferOr) {
                     std::vector<FormulaNodeRef> inFs;
                     for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
                         auto it = edgeFormulas.find(inEdge);
@@ -697,6 +707,19 @@ void buildFormulasCyclewiseInternal(
                 auto roundEnd = Clock::now();
                 double roundMs = std::chrono::duration<double, std::milli>(roundEnd - roundStart).count();
                 roundTimingsMs->push_back(roundMs);
+            }
+        }
+        if (deferOr) {
+            NodePtr out = *depGraph.nodeCycles[cid].begin();
+            std::vector<FormulaNodeRef> inFs;
+            for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
+                auto it = edgeFormulas.find(inEdge);
+                if (it != edgeFormulas.end() && it->second.get()) {
+                    inFs.push_back(it->second);
+                }
+            }
+            if (!inFs.empty()) {
+                nodeFormulas[out] = inFs.size() == 1 ? inFs[0] : formulaManager.makeOr(inFs);
             }
         }
 
