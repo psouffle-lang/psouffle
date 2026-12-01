@@ -23,6 +23,8 @@ paper experiments remain explicit runner commands.
 
 ## Incremental Smoke Run
 
+`evaluation/inc/benchmarks/` is not tracked by git and must be present locally.
+
 ```bash
 python3 evaluation/inc/benchmarks/side_channel/artifact/run_artifact_experiment.py smoke
 python3 evaluation/inc/benchmarks/side_channel/artifact/collect_artifact_data.py

@@ -23,6 +23,7 @@
 /*.tsv
 
 # Local benchmark/checkouts
+/evaluation/inc/benchmarks/
 /problog-benchmark/
 /side_channel_inc/
 /side_channel_inc_*/

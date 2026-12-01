@@ -20,7 +20,6 @@
   and experiment automation.
 - [../evaluation/inc/README.md](../evaluation/inc/README.md): incremental
   experiment profiles and table/figure collection.
-- [../evaluation/inc/benchmarks/side_channel/docs/INDEX.md](../evaluation/inc/benchmarks/side_channel/docs/INDEX.md): incremental benchmark documentation index.
 - [../evaluation/full/README.md](../evaluation/full/README.md): full/rewrite
   experiments, competitor inputs, and conversion/analysis scripts.
 - Full benchmark descriptions: [side-channel](../evaluation/full/side_channel/README.md),

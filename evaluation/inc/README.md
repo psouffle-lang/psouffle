@@ -6,6 +6,9 @@ delta files, plus the upstream provisional A1-A11 synthetic suite.
 The compiler defaults to this repository's `build/src/souffle`; override it
 with `--souffle-bin` or `SOUFFLE_BIN`.
 
+`benchmarks/` is not tracked by git; place the benchmark workspace there
+locally before running the entry points below.
+
 ## Entry Points
 
 - `benchmarks/side_channel/artifact/run_artifact_experiment.py`: run
