@@ -8,6 +8,7 @@
 #include "souffle/problog/formula/FormulaManager.h"
 #include "souffle/problog/formula/CuddManager.h"
 #include <queue>
+#include <functional>
 #include <set>
 #include <map>
 #include <memory>
@@ -386,6 +387,14 @@ struct FcHeartbeatSnapshot {
     std::size_t edgeFormulaCount = 0;
 };
 
+// Optional early-finalization hook. When set, each node formula is reported as soon as its SCC
+// is finished, and formulas whose consumers are all finished are released, so the BDD manager
+// only keeps the live frontier instead of every formula until the end.
+template<typename FormulaNodeRef>
+struct FcEarlyFinalHook {
+    static inline std::function<void(const NodePtr&, const FormulaNodeRef&)> onFinal;
+};
+
 template<typename FormulaNodeRef>
 void buildFormulasCyclewiseInternal(
     DerivationGraphViewInterface& view,
@@ -447,6 +456,29 @@ void buildFormulasCyclewiseInternal(
     std::map<NodePtr, FormulaNodeRef> baseNodeFormulas;
     std::map<EdgePtr, FormulaNodeRef> baseEdgeFormulas;
     size_t round = 0;
+    // 0. Structural variable order: walk edges by dependency depth and give each probabilistic
+    //    input fact, then the edge itself, the next BDD variable index, so the variables of one
+    //    derivation step start next to each other (dynamic reordering refines from there).
+    {
+        std::vector<EdgePtr> ordered = collectSortedEdges(view.getEdges());
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const EdgePtr& a, const EdgePtr& b) {
+            auto ia = depGraph.edgeDepthsGlobal.find(a);
+            auto ib = depGraph.edgeDepthsGlobal.find(b);
+            std::size_t da = ia == depGraph.edgeDepthsGlobal.end() ? 0 : ia->second;
+            std::size_t db = ib == depGraph.edgeDepthsGlobal.end() ? 0 : ib->second;
+            return da < db;
+        });
+        for (const auto& edge : ordered) {
+            for (const auto& input : view.getInputs(edge)) {
+                if (input->isFact && input->getProbability() < 1.0 && !seedTrueNodes.count(input)) {
+                    formulaManager.getVarIndex(*input);
+                }
+            }
+            if (!edge->isDeterministic()) {
+                formulaManager.getVarIndex(*edge);
+            }
+        }
+    }
     // 1. Initialize formulas
     auto initializeNode = [&](const NodePtr& node) {
         if (seedTrueNodes.count(node)) {
@@ -498,6 +530,19 @@ void buildFormulasCyclewiseInternal(
     }
     auto baseInitMs = toMs(Clock::now() - baseStart);
 
+    auto& earlyHook = FcEarlyFinalHook<FormulaNodeRef>::onFinal;
+    std::unordered_map<NodePtr, std::size_t> pendingConsumers;
+    if (earlyHook) {
+        for (const auto& edge : view.getEdges()) {
+            for (const auto& input : view.getInputs(edge)) {
+                ++pendingConsumers[input];
+            }
+        }
+    }
+    auto releaseNode = [&](const NodePtr& n) {
+        nodeFormulas.erase(n);
+        baseNodeFormulas.erase(n);
+    };
     // 2. Schedule SCCs
     auto cycleTotalStart = Clock::now();
     auto lastHeartbeat = overallStart;
@@ -546,6 +591,7 @@ void buildFormulasCyclewiseInternal(
         visited[cid] = true;
 
         const auto& cycleEdges = depGraph.edgeCycles[cid];
+
         const auto orderedCycleEdges = collectSortedEdges(cycleEdges);
         bool batched = false;
         if (freshFormulaMaps && orderedRegistration && depGraph.nodeCycles[cid].size() == 1 &&
@@ -680,6 +726,8 @@ void buildFormulasCyclewiseInternal(
             }
             FormulaNodeRef newEdgeF;
             bool allAvailable = true;
+            bool parkedOnCycleInput = false;
+            bool gaveUp = false;
             {
                 std::vector<FormulaNodeRef> inputs = { baseEdgeFormulas[edge] };
                 const auto body = view.getInputs(edge);
@@ -701,6 +749,16 @@ void buildFormulasCyclewiseInternal(
                     }
                     if (!ok) {
                         allAvailable = false;
+                        if (!view.getBodyNegations(edge)[i]) {
+                            auto cycIt = depGraph.nodeToCycleIndex.find(input);
+                            if (cycIt != depGraph.nodeToCycleIndex.end() && cycIt->second == cid) {
+                                // Requeueing with an unchanged priority can starve the edges that
+                                // produce this input. Park the edge: the node-update path re-pushes
+                                // every in-cycle outgoing edge once the input gets a formula.
+                                parkedOnCycleInput = true;
+                                break;
+                            }
+                        }
                         auto& sc = stallCount[edge];
                         sc++;
                         if (DerivationGraphViewInterface::isVerboseEnabled() &&
@@ -715,14 +773,17 @@ void buildFormulasCyclewiseInternal(
                                           << " after " << sc << " stalls; setting formula to False to continue."
                                           << std::endl;
                             }
-                            edgeFormulas[edge] = formulaManager.getFalse();
-                            allAvailable = true;  // allow propagation of False to break the cycle
+                            gaveUp = true;  // propagate False, never a partial conjunction of inputs
+                            allAvailable = true;
                         }
                         break;
                     }
                     inputs.push_back(lit);
                 }
 
+                if (!allAvailable && parkedOnCycleInput) {
+                    continue;
+                }
                 if (!allAvailable) {
                     worklist.push({edge, depGraph.edgeDepthsGlobal.at(edge), static_cast<int>(edge->getId())});
                     inWorklist.insert(edge);
@@ -732,7 +793,9 @@ void buildFormulasCyclewiseInternal(
                     continue;
                 }
 
-                if (inputs.size() == 1) {
+                if (gaveUp) {
+                    newEdgeF = formulaManager.getFalse();
+                } else if (inputs.size() == 1) {
                     newEdgeF = inputs[0];
                 } else if (fcProfile) {
                     auto andStart = Clock::now();
@@ -752,7 +815,7 @@ void buildFormulasCyclewiseInternal(
 
                 FormulaNodeRef newNodeF;
                 bool hasNewNodeF = false;
-                if (!hasNewNodeF) {
+                if (!hasNewNodeF && !deferOr) {
                     std::vector<FormulaNodeRef> inFs;
                     for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
                         auto it = edgeFormulas.find(inEdge);
@@ -804,7 +867,44 @@ void buildFormulasCyclewiseInternal(
                 roundTimingsMs->push_back(roundMs);
             }
         }
+        if (deferOr) {
+            NodePtr out = *depGraph.nodeCycles[cid].begin();
+            std::vector<FormulaNodeRef> inFs;
+            for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
+                auto it = edgeFormulas.find(inEdge);
+                if (it != edgeFormulas.end() && it->second.get()) {
+                    inFs.push_back(it->second);
+                }
+            }
+            if (!inFs.empty()) {
+                nodeFormulas[out] = inFs.size() == 1 ? inFs[0] : formulaManager.makeOr(inFs);
+            }
+        }
 
+        if (earlyHook) {
+            // Every edge belongs to its output node's SCC, so this SCC's formulas are final.
+            for (const auto& n : depGraph.nodeCycles[cid]) {
+                auto it = nodeFormulas.find(n);
+                if (it != nodeFormulas.end()) {
+                    earlyHook(n, it->second);
+                }
+            }
+            for (const auto& e : depGraph.edgeCycles[cid]) {
+                for (const auto& input : view.getInputs(e)) {
+                    auto pc = pendingConsumers.find(input);
+                    if (pc != pendingConsumers.end() && pc->second > 0 && --pc->second == 0) {
+                        releaseNode(input);
+                    }
+                }
+                edgeFormulas.erase(e);
+                baseEdgeFormulas.erase(e);
+            }
+            for (const auto& n : depGraph.nodeCycles[cid]) {
+                if (pendingConsumers[n] == 0) {
+                    releaseNode(n);
+                }
+            }
+        }
         for (auto succ : depGraph.reverseDependencies[cid]) {
             if (--remainingInDegrees[succ] == 0) {
                 ready.push(succ);

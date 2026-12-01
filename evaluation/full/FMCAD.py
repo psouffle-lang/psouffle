@@ -2500,6 +2500,14 @@ def _taint_run_case(
                 work_case / "stages" / prev / "output", stage_in
             )
 
+        # Predecessor stages only hand tuples to the next stage (their outputs are
+        # folded back with probability 1.0), so computing their probabilities is
+        # discarded work that can dominate the case. Run them derivation-only; the
+        # final stage keeps the requested inference mode. PSF_TAINT_FULL_STAGES=1
+        # restores exact inference on every stage.
+        last_stage = stage == stages[-1]
+        full_stages = os.environ.get("PSF_TAINT_FULL_STAGES") == "1"
+        stage_extra = list(run_extra) if (last_stage or full_stages) else ["--derv-only"]
         cmd = [
             str(exe.resolve()),
             "-F",
@@ -2507,7 +2515,7 @@ def _taint_run_case(
             "-D",
             str(stage_out.resolve()),
             "--dumpdot",
-            *list(run_extra),
+            *stage_extra,
         ]
         if has_budget:
             remaining = budget - total_elapsed

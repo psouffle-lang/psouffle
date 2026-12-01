@@ -52,6 +52,7 @@ static inline void resetReorderingState() {
 }
 
 inline void adaptiveReorder(DdManager* manager);
+inline std::uint64_t gCuddGcEpoch = 0;  // bumped after every CUDD GC or reordering
 inline double getCacheHitRate(DdManager* manager);
 
 class BddNodeRef {
@@ -845,6 +846,7 @@ private:
     std::shared_ptr<DdManager> manager;
     std::unordered_map<int, VariableWeight> weights;
     std::uint64_t weightsEpoch_ = 0;
+    std::uint64_t wmcGcEpoch_ = 0;
 
     std::string toStringRecursive(DdNode* node,
                             std::unordered_map<DdNode*, std::string>& cache);
@@ -875,11 +877,13 @@ inline void adaptiveReorder(DdManager* manager) {
 
     if (node_count < 10000) {next = CUDD_REORDER_SIFT_CONVERGE; }
     else if (node_count < 50000) {next = CUDD_REORDER_SIFT; }
-    else if (node_count < 100000) {next = CUDD_REORDER_WINDOW4_CONV; }
-    else if (node_count < 300000) {next = CUDD_REORDER_WINDOW4;}
-    else if (node_count < 1000000) {next = CUDD_REORDER_WINDOW2;}
-    else if (node_count < 3000000) {next = CUDD_REORDER_WINDOW2;}
-    else {next = CUDD_REORDER_NONE; Cudd_AutodynDisable(manager);}
+    else {
+        // Window reordering barely shrinks large derivation-graph BDDs (they kept doubling
+        // until they crossed the old 3M cutoff); group sifting does. Never re-enable autodyn
+        // with CUDD_REORDER_NONE: every triggered reordering then fails and the running
+        // bddAnd/bddOr returns NULL with err=0.
+        next = CUDD_REORDER_GROUP_SIFT;
+    }
 
     if (next != currentReorderingType) {
         Cudd_AutodynEnable(manager, next);
@@ -891,6 +895,7 @@ inline void adaptiveReorder(DdManager* manager) {
 }
 
 inline int myGCFunc(DdManager* dd, const char* str, void* data) {
+    ++gCuddGcEpoch;
     if (kCuddVerbose) {
         std::cout << "[GC] current error code = " << Cudd_ReadErrorCode(dd) << "\n";
         fprintf(stdout, "[GC] Dead = %u, Keys = %u, Mem = %zu\n",
@@ -916,6 +921,7 @@ inline int myGCFunc(DdManager* dd, const char* str, void* data) {
 
 
 inline int myVRFunc(DdManager* dd, const char* str, void* data) {
+    ++gCuddGcEpoch;
     if (kCuddVerbose) std::cout << "[VR] current error code = " << Cudd_ReadErrorCode(dd) << "\n";
     if (reordering_begin) {
         _cudd_reordering_start_time = Clock::now();
@@ -1379,9 +1385,12 @@ inline double WeightedBDDManager::computeWeightedModelCount(const BddNodeRef& no
 //                      << ", negWeight = " << weight.negWeight << std::endl;
 //        }
 //    }
-    if (wmcCacheEpoch_ != weightsEpoch_) {
+    // The cache is keyed by DdNode*; garbage collection recycles node addresses, so entries
+    // filled before a GC or reordering must not be reused afterwards.
+    if (wmcCacheEpoch_ != weightsEpoch_ || wmcGcEpoch_ != gCuddGcEpoch) {
         wmcCache_.clear();
         wmcCacheEpoch_ = weightsEpoch_;
+        wmcGcEpoch_ = gCuddGcEpoch;
     }
     return recursiveWeightedModelCount(node.get(), wmcCache_);
 }
