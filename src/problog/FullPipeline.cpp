@@ -1396,11 +1396,6 @@ static void runBddPipeline(
                 for (const auto& [n, pr] : earlyProbs) {
                     probResult[n] = pr;
                 }
-                buildFormulasCyclewise(subview, *bddManager, compNodeFormulas, compEdgeFormulas);
-                FcEarlyFinalHook<BddNodeRef>::onFinal = nullptr;
-                for (const auto& [n, pr] : earlyProbs) {
-                    probResult[n] = pr;
-                }
                 auto buildMsComp = std::chrono::duration_cast<std::chrono::milliseconds>(
                                            std::chrono::steady_clock::now() - buildStart)
                                            .count();

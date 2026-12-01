@@ -815,7 +815,7 @@ void buildFormulasCyclewiseInternal(
 
                 FormulaNodeRef newNodeF;
                 bool hasNewNodeF = false;
-                if (!hasNewNodeF && !deferOr) {
+                if (!hasNewNodeF) {
                     std::vector<FormulaNodeRef> inFs;
                     for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
                         auto it = edgeFormulas.find(inEdge);
@@ -865,19 +865,6 @@ void buildFormulasCyclewiseInternal(
                 auto roundEnd = Clock::now();
                 double roundMs = std::chrono::duration<double, std::milli>(roundEnd - roundStart).count();
                 roundTimingsMs->push_back(roundMs);
-            }
-        }
-        if (deferOr) {
-            NodePtr out = *depGraph.nodeCycles[cid].begin();
-            std::vector<FormulaNodeRef> inFs;
-            for (auto& inEdge : collectSortedEdges(view.getIncomingEdges(out))) {
-                auto it = edgeFormulas.find(inEdge);
-                if (it != edgeFormulas.end() && it->second.get()) {
-                    inFs.push_back(it->second);
-                }
-            }
-            if (!inFs.empty()) {
-                nodeFormulas[out] = inFs.size() == 1 ? inFs[0] : formulaManager.makeOr(inFs);
             }
         }
 
