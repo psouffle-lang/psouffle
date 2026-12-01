@@ -515,6 +515,8 @@ void buildFormulasCyclewiseInternal(
             }
             FormulaNodeRef newEdgeF;
             bool allAvailable = true;
+            bool parkedOnCycleInput = false;
+            bool gaveUp = false;
             {
                 std::vector<FormulaNodeRef> inputs = { baseEdgeFormulas[edge] };
                 for (size_t i = 0; i < view.getInputs(edge).size(); ++i) {
@@ -534,6 +536,16 @@ void buildFormulasCyclewiseInternal(
                     }
                     if (!ok) {
                         allAvailable = false;
+                        if (!view.getBodyNegations(edge)[i]) {
+                            auto cycIt = depGraph.nodeToCycleIndex.find(input);
+                            if (cycIt != depGraph.nodeToCycleIndex.end() && cycIt->second == cid) {
+                                // Requeueing with an unchanged priority can starve the edges that
+                                // produce this input. Park the edge: the node-update path re-pushes
+                                // every in-cycle outgoing edge once the input gets a formula.
+                                parkedOnCycleInput = true;
+                                break;
+                            }
+                        }
                         auto& sc = stallCount[edge];
                         sc++;
                         if (DerivationGraphViewInterface::isVerboseEnabled() &&
@@ -548,14 +560,17 @@ void buildFormulasCyclewiseInternal(
                                           << " after " << sc << " stalls; setting formula to False to continue."
                                           << std::endl;
                             }
-                            edgeFormulas[edge] = formulaManager.getFalse();
-                            allAvailable = true;  // allow propagation of False to break the cycle
+                            gaveUp = true;  // propagate False, never a partial conjunction of inputs
+                            allAvailable = true;
                         }
                         break;
                     }
                     inputs.push_back(lit);
                 }
 
+                if (!allAvailable && parkedOnCycleInput) {
+                    continue;
+                }
                 if (!allAvailable) {
                     worklist.push({edge, depGraph.edgeDepthsGlobal.at(edge), static_cast<int>(edge->getId())});
                     inWorklist.insert(edge);
@@ -565,7 +580,9 @@ void buildFormulasCyclewiseInternal(
                     continue;
                 }
 
-                if (inputs.size() == 1) {
+                if (gaveUp) {
+                    newEdgeF = formulaManager.getFalse();
+                } else if (inputs.size() == 1) {
                     newEdgeF = inputs[0];
                 } else if (fcProfile) {
                     auto andStart = Clock::now();
