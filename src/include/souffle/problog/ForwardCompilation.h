@@ -8,6 +8,7 @@
 #include "souffle/problog/formula/FormulaManager.h"
 #include "souffle/problog/formula/CuddManager.h"
 #include <queue>
+#include <functional>
 #include <set>
 #include <map>
 #include <memory>
@@ -358,6 +359,14 @@ struct FcHeartbeatSnapshot {
     std::size_t edgeFormulaCount = 0;
 };
 
+// Optional early-finalization hook. When set, each node formula is reported as soon as its SCC
+// is finished, and formulas whose consumers are all finished are released, so the BDD manager
+// only keeps the live frontier instead of every formula until the end.
+template<typename FormulaNodeRef>
+struct FcEarlyFinalHook {
+    static inline std::function<void(const NodePtr&, const FormulaNodeRef&)> onFinal;
+};
+
 template<typename FormulaNodeRef>
 void buildFormulasCyclewiseInternal(
     DerivationGraphViewInterface& view,
@@ -399,6 +408,29 @@ void buildFormulasCyclewiseInternal(
     std::map<NodePtr, FormulaNodeRef> baseNodeFormulas;
     std::map<EdgePtr, FormulaNodeRef> baseEdgeFormulas;
     size_t round = 0;
+    // 0. Structural variable order: walk edges by dependency depth and give each probabilistic
+    //    input fact, then the edge itself, the next BDD variable index, so the variables of one
+    //    derivation step start next to each other (dynamic reordering refines from there).
+    {
+        std::vector<EdgePtr> ordered = collectSortedEdges(view.getEdges());
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const EdgePtr& a, const EdgePtr& b) {
+            auto ia = depGraph.edgeDepthsGlobal.find(a);
+            auto ib = depGraph.edgeDepthsGlobal.find(b);
+            std::size_t da = ia == depGraph.edgeDepthsGlobal.end() ? 0 : ia->second;
+            std::size_t db = ib == depGraph.edgeDepthsGlobal.end() ? 0 : ib->second;
+            return da < db;
+        });
+        for (const auto& edge : ordered) {
+            for (const auto& input : view.getInputs(edge)) {
+                if (input->isFact && input->getProbability() < 1.0 && !seedTrueNodes.count(input)) {
+                    formulaManager.getVarIndex(*input);
+                }
+            }
+            if (!edge->isDeterministic()) {
+                formulaManager.getVarIndex(*edge);
+            }
+        }
+    }
     // 1. Initialize formulas
     for (const auto& node : collectSortedNodes(view.getNodes())) {
         if (seedTrueNodes.count(node)) {
@@ -437,6 +469,19 @@ void buildFormulasCyclewiseInternal(
     }
     auto baseInitMs = toMs(Clock::now() - baseStart);
 
+    auto& earlyHook = FcEarlyFinalHook<FormulaNodeRef>::onFinal;
+    std::unordered_map<NodePtr, std::size_t> pendingConsumers;
+    if (earlyHook) {
+        for (const auto& edge : view.getEdges()) {
+            for (const auto& input : view.getInputs(edge)) {
+                ++pendingConsumers[input];
+            }
+        }
+    }
+    auto releaseNode = [&](const NodePtr& n) {
+        nodeFormulas.erase(n);
+        baseNodeFormulas.erase(n);
+    };
     // 2. Schedule SCCs
     auto cycleTotalStart = Clock::now();
     auto lastHeartbeat = overallStart;
@@ -655,6 +700,30 @@ void buildFormulasCyclewiseInternal(
             }
         }
 
+        if (earlyHook) {
+            // Every edge belongs to its output node's SCC, so this SCC's formulas are final.
+            for (const auto& n : depGraph.nodeCycles[cid]) {
+                auto it = nodeFormulas.find(n);
+                if (it != nodeFormulas.end()) {
+                    earlyHook(n, it->second);
+                }
+            }
+            for (const auto& e : depGraph.edgeCycles[cid]) {
+                for (const auto& input : view.getInputs(e)) {
+                    auto pc = pendingConsumers.find(input);
+                    if (pc != pendingConsumers.end() && pc->second > 0 && --pc->second == 0) {
+                        releaseNode(input);
+                    }
+                }
+                edgeFormulas.erase(e);
+                baseEdgeFormulas.erase(e);
+            }
+            for (const auto& n : depGraph.nodeCycles[cid]) {
+                if (pendingConsumers[n] == 0) {
+                    releaseNode(n);
+                }
+            }
+        }
         for (auto succ : depGraph.reverseDependencies[cid]) {
             if (--remainingInDegrees[succ] == 0) {
                 ready.push(succ);

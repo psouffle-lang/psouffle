@@ -1060,7 +1060,21 @@ static void runBddPipeline(
                 SubgraphView subview(std::move(slow.comp.nodes), std::move(slow.comp.edges));
 
                 auto buildStart = std::chrono::steady_clock::now();
+                // Without evidence, report each output as soon as its SCC is final and let the
+                // forward compiler release formulas nobody needs any more.
+                std::unordered_map<NodePtr, double> earlyProbs;
+                if (evidencesByComponent[compId].empty()) {
+                    FcEarlyFinalHook<BddNodeRef>::onFinal = [&](const NodePtr& n, const BddNodeRef& f) {
+                        if (n->needOutput) {
+                            earlyProbs[n] = bddManager->computeWeightedModelCount(f);
+                        }
+                    };
+                }
                 buildFormulasCyclewise(subview, *bddManager, compNodeFormulas, compEdgeFormulas);
+                FcEarlyFinalHook<BddNodeRef>::onFinal = nullptr;
+                for (const auto& [n, pr] : earlyProbs) {
+                    probResult[n] = pr;
+                }
                 auto buildMsComp = std::chrono::duration_cast<std::chrono::milliseconds>(
                                            std::chrono::steady_clock::now() - buildStart)
                                            .count();
