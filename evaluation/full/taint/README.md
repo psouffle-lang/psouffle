@@ -83,3 +83,11 @@ mode. The final outputs are identical to exact inference on every stage.
 Exact `pt-obj` inference on `angulo`, `tuio-droid`, and `video-game` takes
 from over a minute to more than 30 minutes, and its result is discarded.
 Set `PSF_TAINT_FULL_STAGES=1` to run exact inference on every stage again.
+
+Standalone exact `pt-obj` is a known hard case. Its cost depends on the BDD
+variable order and on CUDD dynamic reordering, so the same binary on the same
+input can vary severalfold between runs (for example, 72-225 s on `tuio-droid`).
+On `video-game` it may not finish within 20 minutes. Most of that time goes to
+`reachableT` over the class hierarchy: `Subtype` is nearly transitively closed,
+and each grounding has its own probabilistic event. The outputs are exact in
+every case.
